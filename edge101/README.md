@@ -23,6 +23,8 @@ edge101/
 ├── platformio.ini            # 构建配置 (env: edge101, ESP32 原版, 16MB flash)
 ├── include/config.h          # 引脚/网络/参数 (依据 DFRobot wiki DFR1283)
 ├── src/main.cpp              # 固件主程序
+├── tools/ota_upload.py       # 一键编译 + 以太网 HTTP OTA (日常更新无需 USB)
+├── OTA.md                    # OTA 使用、安全约束与 USB 恢复方法
 ├── lib/SortLogic/src/
 │   ├── Conveyor.h            # 传送带状态机 (纯 C++, 无 Arduino 依赖)
 │   ├── Sorter.h              # 分拣器状态机 (纯 C++)
@@ -42,22 +44,37 @@ edge101/
 └── docs/wiring.md            # 接线图 (引脚依据 wiki 实测规格)
 ```
 
-## 构建
+## 构建与主机测试
 
 ```bash
 # ESP32 固件 (首次自动下载 espressif32 平台 + xtensa 工具链, ~500MB)
-pio run
-pio run -t upload          # 烧录 (Type-C USB; 必要时按 BOOT 进下载模式)
-pio device monitor         # 115200 串口监视
+pio run -e edge101
+pio run -e edge101 -t upload  # 仅首次烧录/故障恢复: Type-C USB
+pio device monitor           # 115200 串口监视; 打开串口可能触发复位
 
 # 主机单测 (验证纯逻辑, 无需硬件/无需 PIO)
-./tests/host/run_tests.sh  # 172 项: Conveyor/Sorter 状态机 (含光门 photo 全路径
-                           # + 虚拟光门位置预测触发), HL2 帧+去重, 协议 JSON,
-                           # MCP23017 EN, 光门边沿去抖, 带面位置跟踪 Track
+./tests/host/run_tests.sh    # 209 项: 状态机、HL2 帧与 TrackGate、协议 JSON、
+                             # MCP23017 EN、光门、Track、BeltWatch 等
 ```
 
-构建已验证 (2026-10-30): `pio run` SUCCESS,
-Flash 682KB/1.25MB (52%), RAM 35KB/320KB (10.7%), 无告警 (含 RMT 步进)。
+构建与测试已复验 (2026-12-08): `pio run -e edge101` SUCCESS，主机测试 **209/209**；
+显式使用 `default_16MB.csv` 双应用分区，每个 OTA 应用槽 6.4MB，构建报告 Flash 11.6%、RAM 12.4%。
+
+## 日常固件更新（以太网 HTTP OTA，无需 USB）
+
+从本目录执行：
+
+```bash
+../.venv/bin/python tools/ota_upload.py
+```
+
+或从仓库根目录执行 `.venv/bin/python edge101/tools/ota_upload.py`。脚本构建后直接上传到
+`http://192.168.2.2/ota`，等待设备校验、写入另一应用槽、自动重启和 OTA 接口恢复。
+仅 stopped 且无设备队列/推杆动作时接受更新；更新前强制停止状态机和 RMT、拉低 STEP 并清 FIFO。
+协议、安全约束、手工 curl 和 USB 恢复方法见 [`OTA.md`](OTA.md)。
+
+**实机验证 (2026-12-08)**：连续两次 HTTP OTA 均返回 `{"ok":true,"reboot":true}`，
+上传 782560 字节，重启后 OTA 接口和 MQTT/网关健康检查恢复；错误口令返回 HTTP 403。
 
 实机以太网踩坑记录 (2026-10-29, 全部已修):
 

@@ -3,6 +3,8 @@
 在 [Laya](https://github.com/NandhaKishorM/laya)（非自回归 System 1 决策模型）之上构建并压测一条
 **语音/文本工业决策回路**。本仓库 = 上游 Laya 引擎 + 本项目新增的回路、基准、教师与部署（下表已标注）。
 
+Agent 开发、真机安全、测试、OTA 与运维入口：[`agent.md`](agent.md)。
+
 ## 架构
 
 ```
@@ -19,7 +21,8 @@
 无硬件时 `sim_devices.py`
 模拟器闭环; 实体硬件用 **EDGE 101 固件** (`edge101/`, 与模拟器行为等价,
 对网关零改动; RMT 硬件脉冲 + 推杆前侧光门时序触发 (未接线走虚拟光门预测)
-见 `edge101/README.md`)。
+见 `edge101/README.md`)。实体控制器日常固件更新使用**以太网 HTTP OTA**，
+无需 USB（首次烧录与故障恢复除外），见 [`edge101/OTA.md`](edge101/OTA.md)。
 E2E 见 `tests/test_sort_mqtt.py`, 固件单测
 `edge101/tests/host/run_tests.sh`。
 
@@ -155,7 +158,15 @@ ollama serve                   # 或 systemctl --user start ollama-serve
 .venv/bin/python vision_input.py --gen      # 可选: 视觉传感器 (合成帧, 摄像头 --camera N)
 # Web 控制台 (loop_ui) 「📤 下发分拣线」按钮: Laya 分类结果 → 网关 → MQTT → 设备
 # E2E 测试 (自包含, 不依赖上面进程): .venv/bin/python tests/test_sort_mqtt.py
+
+# 6) 实体 EDGE101 日常固件更新（以太网 HTTP OTA，无需 USB）
+.venv/bin/python edge101/tools/ota_upload.py
 ```
+
+实体 EDGE101 使用 16MB `app0/app1` 双应用分区。OTA 仅接受**传送带停止、队列为空且推杆空闲**
+的固件更新；错误口令拒绝写入，更新前强制停带并清空设备 FIFO。脚本会等待设备校验、重启
+及 OTA 接口恢复。旧固件首次升级和设备故障恢复仍需 USB，完整说明见
+[`edge101/OTA.md`](edge101/OTA.md)。
 
 **开机自启**（本机已装好，`deploy/` 可在别的机器复现）：三个 systemd 用户服务
 `ollama-serve` → `laya-jev-api` → `laya-loop-ui`（均 `Restart=on-failure`），
@@ -213,7 +224,7 @@ journalctl --user -u laya-loop-ui -f
 | `sim_devices.py` | 设备模拟器: 传送带 + 3 分拣器状态机 (按件计时, 真实时序), 2Hz 遥测, 故障注入 (`--fault-rate` `--no-ack`), 光门模式 (`--photo-wait/--photo-timeout/--photo-dead-sorter`), 运动事件带逐件件号 item/of (`sort/line1/motion`, 与固件契约一致); 真实 PLC 接入时的行为参照 |
 | `broker_local.py` | 本地 MQTT broker (amqtt, 纯 Python, :1883); 生产建议 mosquitto (topic 约定不变) |
 | `vision_input.py` | 视觉传感器接入: 帧 (合成/图片/`--camera N`) → HSV 像素层识别 4 色方块 (ms 级) → 发 `sort/inbound/vision`; 外部带模型传感器可直发同 topic 跳过本模块 |
-| `edge101/` | **物理控制器固件** (EDGE 101 / DFR1283, ESP32): 板载 RJ45 + HuskyLens 2 (UART) + 步进 (MKS SERVO42C 闭环, RMT 硬件脉冲, EN 走 MCP23017) + PCA9685 I2C 3 舵机 + 3 路光门 (推杆推出时序触发, MCP23017 PB0/1/2; 未接线时虚拟光门按带面位置预测); 与 sim_devices 行为等价, 直接实现 `docs/sort-mqtt.md`; 主机单测 `tests/host/run_tests.sh` (142 项), 接线 `docs/wiring.md`, 构建/烧录见 `edge101/README.md` |
+| `edge101/` | **物理控制器固件** (EDGE 101 / DFR1283, ESP32): 板载 RJ45 + HuskyLens 2 (UART) + 步进 (MKS SERVO42C 闭环, RMT 硬件脉冲, EN 走 MCP23017) + PCA9685 I2C 3 舵机 + 3 路光门 (推杆推出时序触发, MCP23017 PB0/1/2; 未接线时虚拟光门按带面位置预测); 与 sim_devices 行为等价, 直接实现 `docs/sort-mqtt.md`; 主机单测 `tests/host/run_tests.sh` (209 项), 接线 `docs/wiring.md`, 构建/首次 USB 烧录见 `edge101/README.md`; 日常以太网 HTTP OTA 用 `tools/ota_upload.py`，说明见 `OTA.md` |
 | `config/sort_gateway.json` / `config/material_map.json` | 网关配置 / 物料→分拣器映射 (**占位, 内容为测试用**, 待现场确认, 见 `OPEN_QUESTIONS.md`) |
 | `tests/test_sort_mqtt.py` | 分拣网关 E2E 77 项 (进程内 broker + 模拟设备 + 网关): 下发/故障恢复/视觉/指令路由 (按指令需求优先于映射表)/SCADA/白名单/统计/divert 时序回归/光门触发 (trigger=photo + 坐标透传)/运动事件时间线 (sort/line1/motion + GET /motion + pos_mm 透传) |
 | `docs/sort-mqtt.md` | MQTT 分拣协议契约 (命令/应答/遥测 topic, 状态机, 白名单, 安全降级, PLC 接入清单) |
