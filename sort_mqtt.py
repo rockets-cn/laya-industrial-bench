@@ -107,6 +107,9 @@ DEFAULT_CFG = {
     # (显式失败, 绝不盲推). 滑动窗口: 每推成一件截止时间顺延 (2026-11-20,
     # 固定窗口对大批量必误伤). 实机建议 >= 90s (密集上料/放料节奏).
     "verified_timeout_s": 90.0,
+    # 相机已确认且 divert 已入设备 FIFO 后, 等 IR/推杆最终完成的独立超时.
+    # 超时必须 reset (停带+清设备 FIFO), 否则漏过 IR 的件会把命令留给下一件.
+    "verified_physical_timeout_s": 15.0,
     # 运动事件时间线 (sort/line1/motion): 保留最近 N 条, GET /motion 供
     # "让示意图动起来"的动画还原实际情况 (推杆何时推出/光门何时触发).
     "motion_keep": 100,
@@ -265,6 +268,11 @@ class SortGateway:
         # verified_loop 处理. {job_id: {job, remaining, pushed, deadline}}
         self.verified_jobs = {}
         self.verified_lock = threading.Lock()
+        # 固件 queued-ack 只表示「已入 FIFO」, 不是物理推完。verified 的逐件
+        # 子 job 在这里等待最终 ok-ack 或 motion ready/done, 再回写父 job 进度。
+        # {child_job_id: job}; 完成/故障/父作业取消时移除, 保证只结算一次。
+        self.physical_jobs = {}
+        self.physical_lock = threading.Lock()
         # 完成延时停带 (用户 2026-11-19: 完成任务后 10s 停传送带):
         # 作业完成时刻 + idle_stop_after_job_s; 新作业/手动起带清除;
         # verified_loop 到期且全闲时发 stop. None=无待停.
@@ -394,19 +402,31 @@ class SortGateway:
               "job_id": payload.get("job_id", ""),
               "item": payload.get("item", 0),
               "of": payload.get("of", 0),
-              # 数据来源: sim 模拟器显式带 src=sim; 物理设备 (固件) 未带 → 记 device.
-              # 页面按此区分「模拟/真实」数据源, 各自还原, 互不混入.
+              # 数据来源: 事件显式带 src 则照录, 未带 (固件/sim 均不带) → 记 device.
+              # 孪生网页数据源固定真实 (device), 据此同步动画.
               "src": payload.get("src") or "device"}
         self.motion.append(ev)
         self._publish("sort/event/motion", ev)
+        if (ev["state"] == "ready" and ev["via"] == "done"
+                and ev["job_id"]):
+            # 运动事件是物理完成证据; 若最终 ok-ack 先到, 这里幂等不再结算。
+            self._complete_physical_job(ev["job_id"], "motion")
 
     def _set_ack(self, kind, name, job_id, payload):
         with self._pending_lock:
             p = self._pending.get((kind, name, job_id))
+        result = payload.get("result", "fault")
         if p:
-            p["result"] = payload.get("result", "fault")
+            p["result"] = result
             p["note"] = payload.get("note", "")
             p["event"].set()
+        # queued 之后的最终 ok/fault 没有 _wait_ack 等待者, 由这里完成
+        # verified 异步物理作业; 初次 ok (sim 同步路径) 不在 physical_jobs, 自动跳过。
+        if kind == "sorter" and result in ("ok", "fault"):
+            if result == "ok":
+                self._complete_physical_job(job_id, "ack")
+            else:
+                self._fail_physical_job(job_id, payload.get("note") or "divert fault")
 
     # ---------- 视觉入站 ----------
     def _on_vision(self, payload):
@@ -686,6 +706,7 @@ class SortGateway:
                 self.verified_jobs[job["job_id"]] = {
                     "job": job,
                     "remaining": remaining,
+                    "accepted": 0,  # 已相机确认且设备接受的累计件数
                     "pushed": 0,
                     "deadline": time.time() + vtimeout,
                 }
@@ -706,12 +727,15 @@ class SortGateway:
                 groups[k] = dict(a)
                 order.append(k)
         job["divert_results"] = []
+        ack_results = []
         for k in order:
             g = groups[k]
-            ok, note = self._divert_cmd(job, g["yard"], g)
+            ok, note, ack_result = self._divert_cmd(job, g["yard"], g)
+            ack_results.append(ack_result)
             job["divert_results"].append({"yard": g["yard"],
                                           "material": g["material"],
-                                          "qty": g["qty"], "ok": ok, "note": note})
+                                          "qty": g["qty"], "ok": ok,
+                                          "ack_result": ack_result, "note": note})
             if not ok:
                 return self._fail(job, f"sorter{g['yard']}",
                                    f"divert 无应答/失败: {note}")
@@ -721,6 +745,20 @@ class SortGateway:
                            {"ts": _now(), "job_id": job["job_id"],
                             "sorter": a["yard"], "material": a["material"],
                             "qty": a["qty"]})
+        # verified 逐件子 job 收到 queued 时只完成「入 FIFO」; 不记 done、不加
+        # 父 job pushed、不启动完成停带。等最终 ok-ack / motion done 后由
+        # _complete_physical_job 结算。worker 可继续收后续视觉件, 不阻塞下发。
+        if (self.cfg.get("dispatch_mode") == "verified"
+                and job.get("parent_job_id") and len(order) == 1
+                and ack_results == ["queued"]):
+            job["outcome"] = "pending_physical"
+            with self.physical_lock:
+                self.physical_jobs[job["job_id"]] = job
+            self._verified_accepted(job["parent_job_id"])
+            self._batch_event(job, "physical_pending")
+            print(f"[gateway] {job['job_id']} 已入设备队列, 等待物理推完 "
+                  f"(parent={job['parent_job_id']})", flush=True)
+            return
         # 3. 完成: 批间停带 (配置项), 停带失败不阻塞 done
         if self.cfg["stop_conveyor_after_batch"]:
             self._conveyor_cmd(job, "stop", required=False)
@@ -729,8 +767,8 @@ class SortGateway:
         self._batch_event(job, "done")
         self._record_job(job)
         if job.get("parent_job_id"):
-            # verified 进度: 逐件 vision divert 完成 -> 父语音 job pushed+1
-            # (父作业耗尽才算"任务完成", 停带时机由 _verified_progress 安排)
+            # sim/同步设备 ok 一次同时包含「接受+物理完成」。
+            self._verified_accepted(job["parent_job_id"])
             self._verified_progress(job["parent_job_id"], "done")
         else:
             self._schedule_idle_stop()
@@ -771,8 +809,8 @@ class SortGateway:
             "t_done": time.time(),
             "source": job.get("source"),
             "actions": job.get("actions"),
-            "pushed": job.get("pushed"),        # verified: 已核对推送件数
-            "remaining": job.get("remaining"),  # verified: 未核对件数
+            "pushed": job.get("pushed"),        # verified: 物理推完件数 (非 queued 数)
+            "remaining": job.get("remaining"),  # verified: 尚未物理推完件数
             "outcome": job.get("outcome"),
             "fault": job.get("fault"),
             "e2e_ms": round(job.get("e2e_s", 0.0) * 1000, 1),
@@ -842,9 +880,17 @@ class SortGateway:
                 self._pending.pop((kind, name, job_id), None)
 
     def _send_with_retry(self, kind, name, job_id, payload, timeout=None):
-        """发布命令 + 等应答. 返回 (ok, note).
+        """兼容传送带等同步命令: 只返回 (ok, note)."""
+        ok, note, _result = self._send_with_retry_result(
+            kind, name, job_id, payload, timeout=timeout)
+        return ok, note
 
-        - ok-ack  -> 成功
+    def _send_with_retry_result(self, kind, name, job_id, payload, timeout=None):
+        """发布命令 + 等首个应答, 返回 (ok, note, result).
+
+        result=queued 仅表示固件已接收入 FIFO, 不表示推杆完成; 调用方可据此
+        注册异步物理完成等待。ok 才是设备完成, fault 立即失败。
+
         - fault-ack -> 立即失败 (重发不会让设备恢复)
         - busy-ack -> 设备正在执行本 job: 绝不重发 (重发 = 重复拨料),
           只延长等待 (busy_wait_s, 最多 busy_wait_max_ext 次)
@@ -872,23 +918,21 @@ class SortGateway:
             need_pub = False
             result, note = self._wait_ack(kind, name, job_id, wait_s)
             if result in ("ok", "queued"):
-                # ok     = 设备已完成 (sim 全推完才回 ok)
-                # queued = 固件 divert 已入队即回, 物理推杆异步进行, 最后件
-                #          推完固件另发一条 ok (网关 fire-and-forget, 不阻塞等).
-                # 两者都算"命令已被接受" -> 成功, 绝不重发 (重发 = 重复入队).
+                # ok     = 设备已完成; queued = 仅入队, 物理完成另等最终 ok/motion。
+                # 两者都算命令接受成功, 绝不重发 (重发 = 重复入队).
                 self.stats.cmd_ack(True, time.perf_counter() - t_start,
                                    republished > 0)
-                return True, note
+                return True, note, result
             if result == "fault":
                 self.stats.cmd_ack(False, time.perf_counter() - t_start,
                                    republished > 0)
-                return False, note or "fault"
+                return False, note or "fault", result
             if result == "busy":
                 exts += 1
                 if exts > max_ext:
                     self.stats.cmd_ack(False, time.perf_counter() - t_start,
                                        republished > 0)
-                    return False, note or "busy 超出等待窗口"
+                    return False, note or "busy 超出等待窗口", result
                 saw_busy = True
                 continue          # 不重发, 继续等 busy_wait_s
             # result is None: 窗口内无应答
@@ -899,12 +943,12 @@ class SortGateway:
                 if exts > max_ext:
                     self.stats.cmd_ack(False, time.perf_counter() - t_start,
                                        republished > 0)
-                    return False, note or "busy 超出等待窗口"
+                    return False, note or "busy 超出等待窗口", result
                 continue
             if pubs > retries:
                 self.stats.cmd_ack(False, time.perf_counter() - t_start,
                                    republished > 0)
-                return False, note or "ack_timeout"
+                return False, note or "ack_timeout", result
             need_pub = True
             republished += 1
 
@@ -927,8 +971,8 @@ class SortGateway:
         if self.cfg.get("divert_trigger") == "photo":
             payload["trigger"] = "photo"
             to += float(self.cfg.get("photo_margin_s", 3.0))
-        return self._send_with_retry("sorter", f"sorter{sorter}",
-                                     job["job_id"], payload, timeout=to)
+        return self._send_with_retry_result("sorter", f"sorter{sorter}",
+                                            job["job_id"], payload, timeout=to)
 
     def _batch_event(self, job, phase):
         self._publish("sort/event/batch",
@@ -1008,6 +1052,57 @@ class SortGateway:
         return result
 
     # ---------- verified (2026-11-19 方案 B: 物料校验式下发) ----------
+    def _complete_physical_job(self, job_id, via):
+        """queued 子 job 只在最终 ok / motion done 后结算; 重复证据幂等."""
+        with self.physical_lock:
+            job = self.physical_jobs.pop(job_id, None)
+        if job is None:
+            return False
+        job["outcome"] = "done"
+        job["physical_done_via"] = via
+        job["e2e_s"] = time.time() - job["t0"]
+        if job.get("divert_results"):
+            job["divert_results"][0]["physical_done"] = True
+            job["divert_results"][0]["physical_done_via"] = via
+        print(f"[gateway] 物理推完 {job_id} via={via}", flush=True)
+        self._batch_event(job, "done")
+        self.stats.job_finished(job)
+        self._record_job(job)
+        self._verified_progress(job["parent_job_id"], "done")
+        return True
+
+    def _fail_physical_job(self, job_id, note):
+        with self.physical_lock:
+            job = self.physical_jobs.pop(job_id, None)
+        if job is None:
+            return False
+        self._fail(job, f"sorter{job['actions'][0]['yard']}",
+                   f"物理执行失败: {note}")
+        return True
+
+    def _drop_physical_jobs(self, parent_job_id):
+        """清理网关等待表并返回丢弃数; 设备 FIFO 清理由调用方按故障/撤销决定."""
+        with self.physical_lock:
+            ids = [jid for jid, j in self.physical_jobs.items()
+                   if j.get("parent_job_id") == parent_job_id]
+            for jid in ids:
+                self.physical_jobs.pop(jid, None)
+            return len(ids)
+
+    def _verified_window_s(self, vj):
+        """有已接受未推完件时用物理短超时; 否则等相机确认的长超时."""
+        pending = vj.get("accepted", 0) > vj.get("pushed", 0)
+        key = "verified_physical_timeout_s" if pending else "verified_timeout_s"
+        return float(self.cfg.get(key, 15.0 if pending else 90.0))
+
+    def _verified_accepted(self, parent_job_id):
+        """相机匹配且设备已接受: 是进展, 但不是 pushed/物理完成."""
+        with self.verified_lock:
+            vj = self.verified_jobs.get(parent_job_id)
+            if vj is not None:
+                vj["accepted"] = vj.get("accepted", 0) + 1
+                vj["deadline"] = time.time() + self._verified_window_s(vj)
+
     def _verified_progress(self, job_id, outcome):
         """verified 作业进度记账: 逐件 vision divert done -> pushed+1 /
         remaining-1, 耗尽即父作业完成; 逐件失败 -> 父作业 fault (机器故障
@@ -1021,13 +1116,9 @@ class SortGateway:
             with self.verified_lock:
                 vj["pushed"] += 1
                 vj["remaining"] -= 1
-                # 滑动超时 (2026-11-20): 每推成一件, 截止时间顺延一个窗口 —
-                # 固定 90s 对大批量必误伤 (实测 99 件 @ ~3.1s/件需 5 分钟,
-                # 推到 29 件被超时锁存); 语义改为「连续 N s 零进展才故障」,
-                # 有进展的作业永不超时, 小单行为不变.
-                vj["deadline"] = (time.time()
-                                  + float(self.cfg.get("verified_timeout_s",
-                                                       90.0)))
+                # 滑动超时: 有已接受未推完件 -> 物理短窗 (防漏 IR 后命令
+                # 被下一件消耗); 没有物理在途 -> 恢复视觉确认长窗.
+                vj["deadline"] = time.time() + self._verified_window_s(vj)
                 finished = vj["remaining"] <= 0
             if not finished:
                 self._publish("sort/event/verified",
@@ -1041,6 +1132,7 @@ class SortGateway:
             job["remaining"] = 0
             with self.verified_lock:
                 self.verified_jobs.pop(job_id, None)
+            self._drop_physical_jobs(job_id)
             self._batch_event(job, "done")
             self.stats.job_finished(job)
             self._record_job(job)
@@ -1060,10 +1152,13 @@ class SortGateway:
             job["remaining"] = vj["remaining"]
             with self.verified_lock:
                 self.verified_jobs.pop(job_id, None)
+            dropped = self._drop_physical_jobs(job_id)
             self._demand_drop_job(job_id)
             self._batch_event(job, "fault")
             self.stats.job_finished(job)
             self._record_job(job)
+            if dropped:
+                self._conveyor_cmd(job, "reset", required=False)
 
     def verified_loop(self):
         """verified 作业超时监视: 连续 verified_timeout_s 零进展 (没有任何
@@ -1080,25 +1175,40 @@ class SortGateway:
                 mats = sorted({a.get("material") for a in job.get("actions")
                                if a.get("material")})
                 job["outcome"] = "fault"
-                job["fault"] = {"device": "vision",
-                                 "error": (f"verified 超时: 连续 "
-                                           f"{self.cfg.get('verified_timeout_s', 90.0):.0f}s "
-                                           f"零进展, 仍有 "
-                                           f"{v['remaining']} 件 {mats} 未被"
-                                           f"相机确认 (没见到匹配物料, 未盲推)"),
+                pending = max(0, v.get("accepted", 0) - v["pushed"])
+                if pending:
+                    fault_device = "sorter"
+                    fault_error = (
+                        f"verified 物理执行超时: {pending} 件已被相机确认并入设备 FIFO, "
+                        f"连续 {self.cfg.get('verified_physical_timeout_s', 15.0):.0f}s "
+                        f"未收到最终推完; 已实推 {v['pushed']}, 总剩余 {v['remaining']}. "
+                        f"检查传送带/IR 新沿及旧 FIFO 积压")
+                else:
+                    fault_device = "vision"
+                    fault_error = (
+                        f"verified 视觉确认超时: 连续 "
+                        f"{self.cfg.get('verified_timeout_s', 90.0):.0f}s 零进展, "
+                        f"仍有 {v['remaining']} 件 {mats} 未被相机确认 "
+                        f"(没见到匹配物料, 未盲推)")
+                job["fault"] = {"device": fault_device,
+                                 "error": fault_error,
                                  "ts": _now()}
                 job["e2e_s"] = time.time() - job["t0"]
                 job["pushed"] = v["pushed"]
                 job["remaining"] = v["remaining"]
                 with self.verified_lock:
                     self.verified_jobs.pop(job["job_id"], None)
+                self._drop_physical_jobs(job["job_id"])
                 self._demand_drop_job(job["job_id"])
                 self._latch_fault(job)
                 self.stats.job_finished(job)
                 self._batch_event(job, "fault")
                 self._record_job(job)
-                # 故障安全: 尽力停带 (与 _fail 一致, 无应答不阻塞)
-                self._conveyor_cmd(job, "pause", required=False)
+                # 物理等待超时: 物件可能漏过 IR. 仅 pause 会把旧 FIFO 留给下一件,
+                # 必须 reset (固件 reset 路径停带并清 g_count/g_pendN). 视觉未匹配
+                # 超时尚无设备命令, 仍只 pause.
+                self._conveyor_cmd(job, "reset" if pending else "pause",
+                                   required=False)
                 self._publish("sort/event/verified",
                                {"ts": _now(), "job_id": job["job_id"],
                                 "phase": "timeout",
@@ -1138,6 +1248,7 @@ class SortGateway:
             job["remaining"] = vj["remaining"]
             with self.verified_lock:
                 self.verified_jobs.pop(job_id, None)
+            dropped = self._drop_physical_jobs(job_id)
             self._demand_drop_job(job_id)
             self._batch_event(job, "cancelled")
             self.stats.job_finished(job)
@@ -1148,7 +1259,12 @@ class SortGateway:
             print(f"[gateway] verified job {job_id} 已撤销 "
                   f"(pushed={vj['pushed']} remaining={vj['remaining']})",
                   flush=True)
-            self._schedule_idle_stop()  # 任务已无待办: 开始停带倒计时
+            if dropped:
+                # 已入设备 FIFO 的取消也必须落到设备侧, 否则下一件会顶替执行.
+                self._idle_stop_at = None
+                self._conveyor_cmd(job, "reset", required=False)
+            else:
+                self._schedule_idle_stop()  # 无设备在途: 开始停带倒计时
             return True
         removed = None
         with self.queue_lock:
@@ -1238,6 +1354,7 @@ class SortGateway:
                                            "material": (v["job"].get("actions")
                                                         or [{}])[0].get(
                                                  "material"),
+                                           "accepted": v.get("accepted", 0),
                                            "pushed": v["pushed"],
                                            "remaining": v["remaining"],
                                            "deadline_in_s":

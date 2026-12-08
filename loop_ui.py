@@ -944,52 +944,53 @@ let last3dJobId=''; // 3D 页 (BroadcastChannel 'laya3d'): 仅最新批次转发
 let lastConveyor='stopped'; // 真实带态 (belt 按钮起/停判定 + 文案)
 let twinTimer=null;
 function scheduleTwin(ms){if(twinTimer)clearTimeout(twinTimer);twinTimer=setTimeout(refreshTwin,ms);}
-// ---- 下发列表实时减行 (2026-11-20): 每实推一件, 对应 (仓|物料) 行减一行 ----
-// 行减 = 网关需求台账 /health demands (相机核对一件 consume 1);
-// 「已全部推完」横幅 = 物理推完才出 (用户 2026-11-20: 核对完≠推完, 提前显示误导):
-//   motion ready/done 事件 (推杆推出→收回一个完整周期=一件物理入仓) 按 job 归并计数,
-//   verified 逐件子 job 经 /jobs parent_job_id 指回语音父 job, blind 主 job 自己推.
-//   兜底: 核对完毕后 8s 未见齐推杆事件也亮 (防漏事件卡死) — 显示层, 不改业务态.
+// ---- 下发列表: 核对进度与物理推杆完成分开显示 ----
+// 需求台账消耗 = 相机已核对并已入设备 FIFO, 不等于已推;
+// 实推 = verified 子 job 收到最终 ok / motion ready/done (完整推出→收回周期).
+// 禁止超时兜底亮「全部推完」: 没有物理完成证据时必须继续显示等待/异常。
 let dispBase=null;    // 最近一次下发的逐件基线 [{yard,material}] (render 时记)
 let dispJobId=null;   // 网关 job_id (dispatchRun 成功时记; null=未下发, 不减行)
 let dispLastHtml='';  // 防抖: 内容不变不重排 DOM
-let dispDoneAt=0;     // 首次观察到 job outcome=done 的时刻 (兜底计时起点)
-let pushDone={};      // 父 job_id -> 物理推完件数 (motion 累加)
+let pushDone={};      // 父 job_id -> 物理推完件数 (最终 ok / motion 归并)
 let pushSeen=new Set(); // 已计数的 motion 事件 (ts|job_id 去重)
 function updateDispatchList(d){
  const pre=$('displines'); if(!pre)return;
  if(!dispBase||!dispJobId||!d||d.online===false)return;
  const jobs=d.jobs||[];
  const job=jobs.find(j=>String(j.job_id)===String(dispJobId))||null;
+ const ver=(d.verified||[]).find(v=>String(v.job_id)===String(dispJobId))||null;
  const rem={};
  (d.demands||[]).forEach(e=>{if(e.job_id!==dispJobId)return;
   const k=e.yard+'|'+e.material;rem[k]=(rem[k]||0)+(e.remaining||0);});
  const hasDem=Object.keys(rem).length>0;
- const total=dispBase.length;
- let html;
+ const total=dispBase.length, phys=pushDone[dispJobId]||0;
+ let html, faultText='';
  if(job&&job.outcome==='done'&&!hasDem){
-  if(!dispDoneAt)dispDoneAt=Date.now();
-  const phys=pushDone[dispJobId]||0;
-  if(phys>=total||(dispDoneAt&&Date.now()-dispDoneAt>8000)){
+  if(phys>=total){
    html=`<span style="color:#4ade80">✅ 已全部推完 (${total} 件)</span>`;
   }else{
-   html=`<span style="color:#fb923c">✅ 核对完毕 · 推杆收尾中 ${phys}/${total}</span>`;
+   html=`<span style="color:#fb923c">⚠ 完成应答已到 · 实推确认 ${phys}/${total} · 请检查推杆</span>`;
   }
  }else if(job&&(job.outcome==='fault'||job.outcome==='cancelled')&&!hasDem){
-  html=`<span style="color:#f87171">⚠ 作业${job.outcome==='fault'?'故障中断':'已取消'} · 已推 ${job.pushed||0}/${total} 件 · 剩余作废</span>`;
+  html=`<span style="color:#f87171">⚠ 作业${job.outcome==='fault'?'故障中断':'已取消'} · 实推 ${phys}/${total} 件 · 剩余作废</span>`;
+  faultText=(job.fault&&job.fault.error)||'';
+ }else if(ver&&!hasDem){
+  html=`<span style="color:#fb923c">🔍 核对完毕 · ✅ 实推 ${phys}/${total} · 等待物理完成</span>`;
  }else{
   if(!hasDem)return; // 作业未开始登记需求 / 台账暂不可见: 保持基线不动
-  dispDoneAt=0;
-  // 按基线顺序消耗剩余池: 某 (仓|物料) 还剩几件就保留几行
+  // 剩余需求 = 尚未核对; 已核对只代表已入 FIFO, 实推单独按物理证据计数
   const pool={};Object.keys(rem).forEach(k=>pool[k]=rem[k]);
   const lines=[];
   dispBase.forEach(u=>{const k=u.yard+'|'+u.material;
    if((pool[k]||0)>0){pool[k]--;lines.push(`${u.yard}号仓库: ${MATCN[u.material]||u.material} × 1`);}});
-  const pushed=total-lines.length;
+  const confirmed=total-lines.length;
   html=(lines.length?lines.join('<br>'):'')
-   +(pushed>0?`${lines.length?'<br>':''}<span style="color:#4ade80">✅ 已推 ${pushed}/${total} 件${(d.verified||[]).some(v=>String(v.job_id)===String(dispJobId))?' · 核对中…':''}</span>`:'');
+   +(confirmed>0||phys>0?`${lines.length?'<br>':''}<span style="color:#4ade80">🔍 已核对 ${confirmed}/${total} · ✅ 实推 ${phys}/${total}</span>`:'');
  }
- if(html!==dispLastHtml){dispLastHtml=html;pre.innerHTML=html;}
+ if(html!==dispLastHtml){
+  dispLastHtml=html;pre.innerHTML=html;
+  if(faultText){const detail=document.createElement('div');detail.style.cssText='color:#f87171;margin-top:4px';detail.textContent=faultText;pre.appendChild(detail);}
+ }
 }
 async function refreshTwin(){
  const chip=$('gla-mode');
@@ -1016,8 +1017,14 @@ async function refreshTwin(){
   scheduleTwin(1500);
   return;
  }
- // 物理推完计数: motion ready/done (推杆推出→收回=一件入仓) 按父 job 归并累加
- {const j2p={};(d.jobs||[]).forEach(j=>{if(j.parent_job_id)j2p[j.job_id]=j.parent_job_id;});
+ // 物理推完计数: verified 子 job 的最终 ok (outcome=done) 与 motion ready/done
+ // 都是物理完成证据; 两种来源取最大计数, 事件重复到达不翻倍。
+ {const j2p={},doneByParent={};(d.jobs||[]).forEach(j=>{
+   if(!j.parent_job_id)return;
+   j2p[j.job_id]=j.parent_job_id;
+   if(j.outcome==='done')doneByParent[j.parent_job_id]=(doneByParent[j.parent_job_id]||0)+1;
+  });
+  Object.keys(doneByParent).forEach(p=>{pushDone[p]=Math.max(pushDone[p]||0,doneByParent[p]);});
   (d.events||[]).forEach(ev=>{if(!ev||ev.state!=='ready'||ev.via!=='done'||!ev.job_id)return;
    if((ev.src||'device')!==src)return;
    const p=j2p[ev.job_id]||(dispJobId&&ev.job_id===dispJobId?dispJobId:null);

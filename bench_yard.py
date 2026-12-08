@@ -26,6 +26,8 @@ import sys
 import time
 import urllib.request
 
+from pypinyin import lazy_pinyin
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_pipeline import LAYA, llm_json  # noqa: E402
 import local_qa  # noqa: E402  (本机问答兜底, 纯规则层)
@@ -101,6 +103,8 @@ T2S = str.maketrans({"紅": "红", "綠": "绿", "黃": "黄", "藍": "蓝",
 # 「热水环向」; 长对在前, replace 按序执行)
 HOMOPHONE = [("热水环向红外", "热释电"), ("热水环向", "热释电"),
              ("热试电", "热释电"), ("热事电", "热释电"),  # fp32 同音误字 (2026-11-20 实测)
+             ("热湿垫", "热释电"),  # 模型130实麦转写: 人体热释电 -> 人体热湿垫 (2026-12-08)
+             ("整体红外", "人体红外"),  # 实麦转写: 人体红外 -> 整体红外, 避免前置数量丢失 (2026-12-08)
              ("旋转", "旋钮")]  # fp32 把「旋钮」听成「旋转」(2026-11-20 实测), 旋钮=angle 已有别名
 
 # ASR 慢速/犹豫朗读的重复字归并 (2026-11-20 实测: 「三三号」「库库」「传传感器」)
@@ -109,6 +113,40 @@ DEDUP_ASR = [
     (re.compile(r"([一二两三四五六七八九十幺壹0-9])\1(?=\s*号)"), r"\1"),
     (re.compile(r"([仓库传])\1"), r"\1"),
 ]
+
+
+# 领域词同音归一化: SenseVoice 对「热释电」会稳定输出 热试电/热视电/热势电 等
+# 同音字。只在现有物料别名的等长中文窗口内做精确拼音匹配，不做开放文本模糊纠错。
+# 这样新同音字无需逐个人工补表，也不会把「三个」等数量词卷入模糊匹配。
+_PHONETIC_TERMS = []
+for _alias in sorted((a for a in SENSOR_KEY if re.fullmatch(r"[\u4e00-\u9fff]+", a)),
+                     key=len, reverse=True):
+    _py = tuple(lazy_pinyin(_alias))
+    if len(_py) == len(_alias):
+        _PHONETIC_TERMS.append((_alias, _py))
+
+
+def _domain_homophones(text):
+    """把物料词表内的同音误字归到现有别名; 非中文/数字/其他文本保持原样."""
+    def fix_run(m):
+        s = m.group(0)
+        py = lazy_pinyin(s)
+        if len(py) != len(s):  # 防御: 只处理一汉字一拼音的纯中文串
+            return s
+        out, i = [], 0
+        while i < len(s):
+            for alias, alias_py in _PHONETIC_TERMS:
+                n = len(alias)
+                if i + n <= len(s) and tuple(py[i:i + n]) == alias_py:
+                    out.append(alias)
+                    i += n
+                    break
+            else:
+                out.append(s[i])
+                i += 1
+        return "".join(out)
+
+    return re.sub(r"[\u4e00-\u9fff]+", fix_run, text)
 
 
 def _cn_num(tok):
@@ -294,6 +332,7 @@ def normalize(text):
     text = text.translate(T2S)
     for a, b in HOMOPHONE:
         text = text.replace(a, b)
+    text = _domain_homophones(text)
     for pat, rep in DEDUP_ASR:
         text = pat.sub(rep, text)
     dist = expand_distribution(text)
@@ -670,6 +709,14 @@ CASES = [
      [(2, "pir_sensor", 1)]),
     ("三个热释电进三号仓库",
      [(3, "pir_sensor", 1)]),
+    # 模型130实麦整句 (2026-12-08): 旋转=角度; 热湿垫=热释电=人体红外 (PIR)
+    ("三个旋转传感器到一号仓库两个人体热湿垫到三号仓库三个超声波到三号仓库",
+     [(1, "angle_sensor", 1), (3, "pir_sensor", 1), (3, "ultrasonic_sensor", 1)]),
+    # 实麦变体 (2026-12-08): 整体红外=人体红外; 长口已能定位 1 号仓, 前置数量须保留
+    ("三个整体红外到一号长口", [(1, "pir_sensor", 1)]),
+    # 同源 ASR A/B (2026-12-08): 热释电稳定误作同音字; 拼音词表应统一归位且保留数量/仓号
+    ("一个热视电到一号仓库一个热势电到二号仓库一个热湿垫到三号仓库",
+     [(1, "pir_sensor", 1), (2, "pir_sensor", 1), (3, "pir_sensor", 1)]),
     # 对称后置数量 (ASR 实测语序: "A数量B数量" 无标点): 各自数量归各自
     ("超声波传感器来四个温度湿度传感器两个进一号仓库",
      [(1, "ultrasonic_sensor", 1), (1, "temp_humidity_sensor", 1)]),   # 逐件展开

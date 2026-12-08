@@ -530,14 +530,20 @@ static void hlTick() {
         if (!r) continue;
         float conf = r->conf;
         int id = (int)r->ID;
-        // 定制模型 (algo>=128): ID 统一为 0, 靠名字区分传感器
+        // 定制模型 (algo>=128): ID 统一为 0, 靠名字区分传感器; 同一物料的全名/简称统一映射
         const char* mat = nullptr;
         if (HL_ALGO >= 128 && r->name.length() > 0) {
             const String& nm = r->name;
-            if (nm.indexOf("角度传感器") >= 0)       mat = "angle_sensor";
-            else if (nm.indexOf("超声波传感器") >= 0) mat = "ultrasonic_sensor";
-            else if (nm.indexOf("人体红外传感器") >= 0) mat = "pir_sensor";
-            else if (nm.indexOf("温湿度传感器") >= 0)  mat = "temp_humidity_sensor";
+            if (nm.indexOf("角度传感器") >= 0 || nm.indexOf("旋钮") >= 0 ||
+                nm.indexOf("旋转传感器") >= 0)
+                mat = "angle_sensor";
+            else if (nm.indexOf("超声波") >= 0 || nm.indexOf("超声传感器") >= 0)
+                mat = "ultrasonic_sensor";
+            else if (nm.indexOf("人体红外") >= 0 || nm.indexOf("热释电") >= 0 ||
+                     nm.indexOf("红外传感器") >= 0)
+                mat = "pir_sensor";
+            else if (nm.indexOf("温湿度传感器") >= 0 || nm.indexOf("温度湿度传感器") >= 0)
+                mat = "temp_humidity_sensor";
         }
         if (!mat) mat = hlMaterialName(HL_ALGO, id);
         if (!mat) {

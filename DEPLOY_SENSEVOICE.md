@@ -71,7 +71,7 @@ uv venv .venv -p 3.12
 uv pip install --python .venv/bin/python \
     "torch>=2.0" --index-url https://download.pytorch.org/whl/cpu \
     "transformers>=4.48" safetensors huggingface_hub "numpy<2.3" \
-    fastapi uvicorn edge-tts modelscope
+    fastapi uvicorn edge-tts modelscope pypinyin
 uv pip install --python .venv/bin/python -e .          # laya 本体 (editable)
 ```
 
@@ -84,6 +84,7 @@ uv pip install --python .venv/bin/python -e .          # laya 本体 (editable)
 | edge-tts | 7.2 | 生成测试语音 (zh-CN-XiaoxiaoNeural); **espeak 机器音不可用** (ASR 匹配率 7~59%) |
 | modelscope | 1.40 | SenseVoice 备用下载渠道 (`iic/SenseVoiceSmall`) |
 | sherpa-onnx | 2.0.1 | **ASR 常驻引擎**: 进程内加载同一个 SenseVoice ONNX (免 CLI 冷启动 ~750ms); `bench_industrial.asr()` 首选, 失败自动回退 voxtype CLI |
+| pypinyin | 0.55.0 | 分拣领域词同音归一化: 热试电/热视电/热势电等统一为热释电, 仅在物料白名单词表内匹配 |
 | (可选) faster-whisper + ctranslate2 + av==12.3.0 | 1.2.1 / 4.8.2 / 12.3.0 | 保留 whisper 作为对照基线; 不装则 bench_industrial.py 语音模式改用 voxtype 分支 |
 
 ---
