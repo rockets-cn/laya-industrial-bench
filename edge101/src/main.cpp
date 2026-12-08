@@ -19,6 +19,8 @@
 #include <NetworkClient.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <NetworkServer.h>
+#include <Update.h>
 #include <nvs.h>
 #include <esp_netif.h>
 #include "driver/rmt_tx.h"
@@ -68,6 +70,7 @@ static sort::McpEn mcpEn;
 
 static NetworkClient ethClient;
 static PubSubClient mqtt(ethClient);
+static NetworkServer otaHttpServer(OTA_PORT);
 static volatile bool ethUp = false;
 static bool netifReady = false;
 static esp_netif_t* findEthNetif();
@@ -906,6 +909,138 @@ static void applyStaticIp() {
         Serial.println("[eth] netif 未就绪, loop 中每 2s 重试");
 }
 
+// ================= HTTP OTA (PC -> ESP32 直传, 无反向连接) =================
+static void otaSafeStop() {
+    conv.handleCmd("stop", 0.0);  // 同步改指令态, 防 legacy 脉冲路径重新起转
+    beltHold.conveyorStop();
+    stopStepRmt();
+    if (stepChan) rmt_disable(stepChan);  // 簿记失真也强制停硬件脉冲
+    stepRmtActive = false;
+    digitalWrite(STEPPER_STEP_PIN, LOW);
+    g_head = 0; g_count = 0; g_pendN = 0;
+    push.active = false;
+    for (int n = 1; n <= 3; n++) jogs[n].active = false;
+    servoRestAll();
+}
+
+static void otaHttpReply(NetworkClient& c, int code, const char* phrase,
+                         const String& body) {
+    c.printf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+             "Content-Length: %u\r\nConnection: close\r\n\r\n%s",
+             code, phrase, (unsigned)body.length(), body.c_str());
+}
+
+static void handleOtaHttp() {
+    NetworkClient client = otaHttpServer.accept();
+    if (!client) return;
+    String req;
+    uint32_t begun = millis();
+    while (!req.endsWith("\r\n\r\n") && req.length() < 4096 &&
+           millis() - begun < 4000) {
+        while (client.available() && !req.endsWith("\r\n\r\n") && req.length() < 4096)
+            req += (char)client.read();
+        if (!client.connected() && !client.available()) break;
+        delay(1);
+    }
+    if (!req.endsWith("\r\n\r\n")) {
+        otaHttpReply(client, 400, "Bad Request", "{\"error\":\"bad headers\"}");
+        client.stop();
+        return;
+    }
+    String lower = req;
+    lower.toLowerCase();
+    if (lower.startsWith("get / ")) {
+        otaHttpReply(client, 200, "OK",
+                     "{\"ota\":\"ready\",\"transport\":\"http-post\"}");
+        client.stop();
+        return;
+    }
+    if (!lower.startsWith("post /ota ")) {
+        otaHttpReply(client, 404, "Not Found", "{\"error\":\"use POST /ota\"}");
+        client.stop();
+        return;
+    }
+    auto header = [&](const char* name) -> String {
+        String key = String("\r\n") + name + ":";
+        int p = lower.indexOf(key);
+        if (p < 0) return String();
+        int a = p + key.length();
+        int b = lower.indexOf("\r\n", a);
+        if (b < 0) return String();
+        String v = req.substring(a, b);
+        v.trim();
+        return v;
+    };
+    if (header("x-ota-key") != OTA_PASSWORD) {
+        otaHttpReply(client, 403, "Forbidden", "{\"error\":\"bad ota key\"}");
+        client.stop();
+        return;
+    }
+    long size = header("content-length").toInt();
+    if (size <= 0 || size > 6 * 1024 * 1024L) {
+        otaHttpReply(client, 400, "Bad Request", "{\"error\":\"bad content length\"}");
+        client.stop();
+        return;
+    }
+    bool idle = conv.st == sort::DevState::kStopped && g_count == 0 &&
+                g_pendN == 0 && !push.active && !jogAnyActive();
+    if (!idle) {
+        otaHttpReply(client, 409, "Conflict", "{\"error\":\"stop belt and clear jobs first\"}");
+        client.stop();
+        return;
+    }
+
+    otaSafeStop();
+    mqtt.publish("sort/line1/ota", "{\"state\":\"start\",\"transport\":\"http\"}", false);
+    if (!Update.begin((size_t)size, U_FLASH)) {
+        otaHttpReply(client, 500, "Internal Server Error", "{\"error\":\"update begin\"}");
+        client.stop();
+        return;
+    }
+    if (lower.indexOf("expect: 100-continue") >= 0)
+        client.print("HTTP/1.1 100 Continue\r\n\r\n");
+
+    uint8_t buf[1024];
+    size_t left = (size_t)size;
+    uint32_t lastRx = millis();
+    bool failed = false;
+    while (left > 0) {
+        int avail = client.available();
+        if (avail > 0) {
+            int want = avail;
+            if (want > (int)sizeof(buf)) want = sizeof(buf);
+            if ((size_t)want > left) want = left;
+            int n = client.read(buf, want);
+            if (n <= 0 || Update.write(buf, (size_t)n) != (size_t)n) {
+                failed = true;
+                break;
+            }
+            left -= n;
+            lastRx = millis();
+        } else if (!client.connected() || millis() - lastRx > 10000) {
+            failed = true;
+            break;
+        } else {
+            delay(1);
+        }
+    }
+    if (failed || !Update.end(true) || !Update.isFinished()) {
+        Update.abort();
+        mqtt.publish("sort/line1/ota", "{\"state\":\"error\",\"transport\":\"http\"}", false);
+        otaHttpReply(client, 500, "Internal Server Error", "{\"error\":\"firmware write/verify\"}");
+        client.stop();
+        Serial.println("[ota] HTTP 写入/校验失败");
+        return;
+    }
+    mqtt.publish("sort/line1/ota", "{\"state\":\"done\",\"transport\":\"http\"}", false);
+    otaHttpReply(client, 200, "OK", "{\"ok\":true,\"reboot\":true}");
+    Serial.println("[ota] HTTP 写入校验完成, 自动重启");
+    delay(200);
+    client.stop();
+    delay(200);
+    ESP.restart();
+}
+
 // ================= 生命周期 =================
 void setup() {
     Serial.begin(115200);
@@ -985,6 +1120,11 @@ void setup() {
                          : "[eth] ETH.begin 失败 (PHY 初始化?)");
     WiFi.onEvent(ethEvent);
     applyStaticIp();
+
+    // HTTP OTA: PC 直接 POST 固件到 ESP32, 无设备反向连接。
+    otaHttpServer.begin();
+    Serial.printf("[ota] HTTP ready http://%s:%u/ota (仅停止且空闲时接受)\n",
+                  EDGE_IP.toString().c_str(), OTA_PORT);
 #else
     Serial.println("[eth] 非 ESP32 原版目标: 无板载以太网, MQTT 不可用");
 #endif
@@ -999,6 +1139,9 @@ static uint32_t lastMqttTryMs = 0;
 static uint32_t lastEthTryMs = 0;
 
 void loop() {
+#ifdef CONFIG_IDF_TARGET_ESP32
+    if (ethUp) handleOtaHttp();
+#endif
     steerStepper();
     mcpEn.sync(conv.state());
 

@@ -183,6 +183,11 @@ static const IPAddress BROKER_IP(192, 168, 2, 1);
 static const uint16_t  BROKER_PORT = 1883;
 static const char* MQTT_CLIENT_ID = "edge101-sorter";
 
+// 以太网 HTTP OTA: 首次用 USB 烧入含本配置的固件，之后向 192.168.2.2 直接 POST。
+// 私有分拣网段使用独立口令；如网络边界变化请同时修改此处和上传命令。
+static const uint16_t OTA_PORT = 80;
+static const char* OTA_PASSWORD = "laya" "-edge101-ota";
+
 // ---------- 物料映射 (HuskyLens {object_type, ID} -> 网关白名单物料名) ----------
 // 色块: object_type=1, ID=颜色块号 (HuskyLens 颜色块识别, 1..4)
 // 自定义模型 (YOLO/基础分类): object_type=5, ID=模型里的类别序号
